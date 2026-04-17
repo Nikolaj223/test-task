@@ -21,22 +21,42 @@ func NewService(repo Repository) *Service {
 	}
 }
 
-func (s *Service) Create(ctx context.Context, input CreateInput) (*taskdomain.Task, error) {
+func (s *Service) Create(ctx context.Context, input CreateInput) ([]taskdomain.Task, error) {
 	normalized, err := validateCreateInput(input)
 	if err != nil {
 		return nil, err
 	}
 
-	model := &taskdomain.Task{
-		Title:       normalized.Title,
-		Description: normalized.Description,
-		Status:      normalized.Status,
-	}
 	now := s.now()
-	model.CreatedAt = now
-	model.UpdatedAt = now
+	occurrences, err := buildOccurrences(normalized.ScheduledAt, normalized.Recurrence)
+	if err != nil {
+		return nil, err
+	}
 
-	created, err := s.repo.Create(ctx, model)
+	var recurrenceGroupID *string
+	if normalized.Recurrence != nil {
+		groupID, err := newRecurrenceGroupID()
+		if err != nil {
+			return nil, err
+		}
+		recurrenceGroupID = &groupID
+	}
+
+	models := make([]*taskdomain.Task, 0, len(occurrences))
+	for _, scheduledAt := range occurrences {
+		models = append(models, &taskdomain.Task{
+			Title:             normalized.Title,
+			Description:       normalized.Description,
+			Status:            normalized.Status,
+			ScheduledAt:       scheduledAt,
+			RecurrenceGroupID: recurrenceGroupID,
+			Recurrence:        normalized.Recurrence,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		})
+	}
+
+	created, err := s.repo.CreateMany(ctx, models)
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +87,7 @@ func (s *Service) Update(ctx context.Context, id int64, input UpdateInput) (*tas
 		Title:       normalized.Title,
 		Description: normalized.Description,
 		Status:      normalized.Status,
+		ScheduledAt: normalized.ScheduledAt,
 		UpdatedAt:   s.now(),
 	}
 
@@ -106,6 +127,18 @@ func validateCreateInput(input CreateInput) (CreateInput, error) {
 		return CreateInput{}, fmt.Errorf("%w: invalid status", ErrInvalidInput)
 	}
 
+	scheduledAt, err := normalizeScheduledAt(input.ScheduledAt)
+	if err != nil {
+		return CreateInput{}, err
+	}
+	input.ScheduledAt = scheduledAt
+
+	recurrence, err := normalizeRecurrence(input.Recurrence)
+	if err != nil {
+		return CreateInput{}, err
+	}
+	input.Recurrence = recurrence
+
 	return input, nil
 }
 
@@ -120,6 +153,12 @@ func validateUpdateInput(input UpdateInput) (UpdateInput, error) {
 	if !input.Status.Valid() {
 		return UpdateInput{}, fmt.Errorf("%w: invalid status", ErrInvalidInput)
 	}
+
+	scheduledAt, err := normalizeScheduledAt(input.ScheduledAt)
+	if err != nil {
+		return UpdateInput{}, err
+	}
+	input.ScheduledAt = scheduledAt
 
 	return input, nil
 }

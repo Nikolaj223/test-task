@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
@@ -18,25 +20,83 @@ func New(pool *pgxpool.Pool) *Repository {
 	return &Repository{pool: pool}
 }
 
-func (r *Repository) Create(ctx context.Context, task *taskdomain.Task) (*taskdomain.Task, error) {
+func (r *Repository) CreateMany(ctx context.Context, tasks []*taskdomain.Task) ([]taskdomain.Task, error) {
 	const query = `
-		INSERT INTO tasks (title, description, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, title, description, status, created_at, updated_at
+		INSERT INTO tasks (
+			title,
+			description,
+			status,
+			scheduled_at,
+			recurrence_group_id,
+			recurrence,
+			created_at,
+			updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING
+			id,
+			title,
+			description,
+			status,
+			scheduled_at,
+			recurrence_group_id,
+			recurrence,
+			created_at,
+			updated_at
 	`
 
-	row := r.pool.QueryRow(ctx, query, task.Title, task.Description, task.Status, task.CreatedAt, task.UpdatedAt)
-	created, err := scanTask(row)
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback(ctx)
 
-	return created, nil
+	createdTasks := make([]taskdomain.Task, 0, len(tasks))
+	for _, task := range tasks {
+		recurrenceRaw, err := marshalRecurrence(task.Recurrence)
+		if err != nil {
+			return nil, err
+		}
+
+		row := tx.QueryRow(
+			ctx,
+			query,
+			task.Title,
+			task.Description,
+			task.Status,
+			task.ScheduledAt,
+			task.RecurrenceGroupID,
+			recurrenceRaw,
+			task.CreatedAt,
+			task.UpdatedAt,
+		)
+		created, err := scanTask(row)
+		if err != nil {
+			return nil, err
+		}
+
+		createdTasks = append(createdTasks, *created)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return createdTasks, nil
 }
 
 func (r *Repository) GetByID(ctx context.Context, id int64) (*taskdomain.Task, error) {
 	const query = `
-		SELECT id, title, description, status, created_at, updated_at
+		SELECT
+			id,
+			title,
+			description,
+			status,
+			scheduled_at,
+			recurrence_group_id,
+			recurrence,
+			created_at,
+			updated_at
 		FROM tasks
 		WHERE id = $1
 	`
@@ -60,12 +120,22 @@ func (r *Repository) Update(ctx context.Context, task *taskdomain.Task) (*taskdo
 		SET title = $1,
 			description = $2,
 			status = $3,
-			updated_at = $4
-		WHERE id = $5
-		RETURNING id, title, description, status, created_at, updated_at
+			scheduled_at = $4,
+			updated_at = $5
+		WHERE id = $6
+		RETURNING
+			id,
+			title,
+			description,
+			status,
+			scheduled_at,
+			recurrence_group_id,
+			recurrence,
+			created_at,
+			updated_at
 	`
 
-	row := r.pool.QueryRow(ctx, query, task.Title, task.Description, task.Status, task.UpdatedAt, task.ID)
+	row := r.pool.QueryRow(ctx, query, task.Title, task.Description, task.Status, task.ScheduledAt, task.UpdatedAt, task.ID)
 	updated, err := scanTask(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -95,7 +165,16 @@ func (r *Repository) Delete(ctx context.Context, id int64) error {
 
 func (r *Repository) List(ctx context.Context) ([]taskdomain.Task, error) {
 	const query = `
-		SELECT id, title, description, status, created_at, updated_at
+		SELECT
+			id,
+			title,
+			description,
+			status,
+			scheduled_at,
+			recurrence_group_id,
+			recurrence,
+			created_at,
+			updated_at
 		FROM tasks
 		ORDER BY id DESC
 	`
@@ -129,8 +208,10 @@ type taskScanner interface {
 
 func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 	var (
-		task   taskdomain.Task
-		status string
+		task              taskdomain.Task
+		status            string
+		recurrenceGroupID sql.NullString
+		recurrenceRaw     []byte
 	)
 
 	if err := scanner.Scan(
@@ -138,6 +219,9 @@ func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 		&task.Title,
 		&task.Description,
 		&status,
+		&task.ScheduledAt,
+		&recurrenceGroupID,
+		&recurrenceRaw,
 		&task.CreatedAt,
 		&task.UpdatedAt,
 	); err != nil {
@@ -145,6 +229,24 @@ func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 	}
 
 	task.Status = taskdomain.Status(status)
+	if recurrenceGroupID.Valid {
+		task.RecurrenceGroupID = &recurrenceGroupID.String
+	}
+	if len(recurrenceRaw) > 0 {
+		var recurrence taskdomain.Recurrence
+		if err := json.Unmarshal(recurrenceRaw, &recurrence); err != nil {
+			return nil, err
+		}
+		task.Recurrence = &recurrence
+	}
 
 	return &task, nil
+}
+
+func marshalRecurrence(recurrence *taskdomain.Recurrence) ([]byte, error) {
+	if recurrence == nil {
+		return nil, nil
+	}
+
+	return json.Marshal(recurrence)
 }
